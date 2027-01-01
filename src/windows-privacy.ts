@@ -6,7 +6,8 @@ import { spawnSync } from 'child_process';
 const PRIVATE_DIRECTORY_SCRIPT = String.raw`
 $ErrorActionPreference = 'Stop'
 $path = $env:SCAN2FORM_TEMP_DIRECTORY
-$user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$user = $identity.User
 $system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
 $admins = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
 $trusted = @($user, $system, $admins)
@@ -56,7 +57,14 @@ foreach ($sid in $trusted) {
 
 function Assert-Private([string] $target, [bool] $child) {
     $acl = Read-Acl $target
-    if ($acl.GetOwner([Security.Principal.SecurityIdentifier]) -ne $user) { throw 'Wrong TEMP_DIR owner' }
+    $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier])
+    # The root has an explicit owner. Newly created files use the token's
+    # default owner, which can be Administrators for an elevated process.
+    if ($child) {
+        if ($owner -ne $identity.Owner -or $owner -notin $trusted) { throw 'Wrong child file owner' }
+    } elseif ($owner -ne $user) {
+        throw 'Wrong TEMP_DIR owner'
+    }
     if (!$child -and !$acl.AreAccessRulesProtected) { throw 'TEMP_DIR inherits permissions' }
     $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
     if (!$rules.Count) { throw 'Missing TEMP_DIR DACL' }
