@@ -1,6 +1,6 @@
 {
   "name": "scan2form",
-  "version": "1.5.0",
+  "version": "2.0.0",
   "description": "Local offline bridge allowing web browsers to access physical scanners (WIA, TWAIN, SANE).",
   "main": "dist/scanner-client.js",
   "scripts": {
@@ -19,6 +19,7 @@
     "dist",
     "example",
     "README.md",
+    "SECURITY.md",
     "LICENSE",
     "start-server.bat",
     "start-server.sh"

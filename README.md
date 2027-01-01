@@ -4,6 +4,14 @@ Scan documents from a physical scanner directly into a browser form through a sm
 
 The bridge runs on the user's computer, keeps scan output in a temporary directory, and removes the result after it has been delivered. It supports NAPS2 on Windows, macOS, and Linux, plus SANE on macOS and Linux.
 
+## Upgrading from 1.x
+
+The default loopback URL still works in 2.0. For other setups, check these changes before upgrading.
+
+- [Network access](#network-access) requires HTTPS and a bearer token. Set the client URL to the final HTTPS endpoint because the client rejects redirects.
+- [Device discovery](#local-access-and-device-discovery) requires a trusted browser origin or a configured token. Send the token from scripts that omit browser headers.
+- [Temporary storage](#temporary-storage-and-scan-limits) must be private. If startup rejects an existing directory, set `TEMP_DIR` to a new location under a trusted parent.
+
 ## Quick start
 
 Install the package and start the local bridge:
@@ -188,5 +196,7 @@ npm install
 npm run build
 npm test
 ```
+
+The bridge server runs on Node.js built-ins only — keep the `dependencies` section of `package.json` empty. Anything the server needs must come from the standard library; this is deliberate (see [Security and configuration](#security-and-configuration)) and is what keeps the package's supply-chain footprint at zero.
 
 The package publishes the compiled server, the browser ESM client, and the example UI. The browser bundle is served at `/dist/esm/scanner-client.js`; the server bundle is not exposed as a static web asset.

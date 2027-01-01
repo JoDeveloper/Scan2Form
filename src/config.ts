@@ -25,7 +25,7 @@ function parseOrigins(value: string | undefined): string[] {
 }
 
 export const CONFIG = {
-    VERSION: '1.5.0',
+    VERSION: '2.0.0',
     PORT: parsePositiveInteger(process.env.PORT, 3000),
     HOST: process.env.HOST || '127.0.0.1',
     TLS_CERT_FILE: process.env.SCAN2FORM_TLS_CERT_FILE || '',
