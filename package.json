@@ -45,6 +45,9 @@
     "node": ">=16"
   },
   "dependencies": {},
+  "overrides": {
+    "glob@10": "npm:fast-glob@3.3.3"
+  },
   "devDependencies": {
     "@types/jest": "^30.0.0",
     "@types/node": "^20.10.6",
