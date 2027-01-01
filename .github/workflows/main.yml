@@ -2,30 +2,82 @@ name: Publish Package
 
 on:
   push:
-    branches:
-      - main  # or the branch you want to trigger release
+    branches: [main, dev]
+    paths:
+      - package.json
+      - .github/workflows/main.yml
+  # Manual runs verify authentication only.
+  workflow_dispatch:
 
 jobs:
   publish:
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v3
+    environment:
+      name: npm
+      deployment: false
+    permissions:
+      contents: read
+      id-token: write
 
-      - name: Use Node.js
-        uses: actions/setup-node@v3
+    steps:
+      - uses: actions/checkout@v6
         with:
-          node-version: '20'
-          registry-url: 'https://registry.npmjs.org/'
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+
+      - name: Check for a new npm version
+        id: release
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          previous=$(git show "$BEFORE:package.json" | jq -er .version)
+          version=$(jq -er .version package.json)
+          if [[ "$version" == "$previous" ]]; then
+            echo "Version $version is unchanged. Skipping publication."
+            exit 0
+          fi
+
+          versions=$(npm view scan2form versions --json --prefer-online)
+          jq -e 'type == "array" and length > 0' <<< "$versions" > /dev/null
+          if jq -e --arg v "$version" 'index($v) != null' <<< "$versions" > /dev/null; then
+            echo "scan2form@$version is already on npm. Skipping publication."
+            exit 0
+          fi
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+
+      - name: Verify npm trusted publishing without uploading
+        if: steps.release.outputs.publish != 'true'
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const identity = await core.getIDToken('npm:registry.npmjs.org')
+            const response = await fetch('https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/scan2form', {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${identity}` },
+              redirect: 'error'
+            })
+            if (!response.ok || !(await response.json()).token) {
+              throw new Error(`npm rejected trusted publishing for scan2form (HTTP ${response.status})`)
+            }
+            core.info('npm accepted the GitHub Actions identity for scan2form. No upload requested.')
 
       - name: Install dependencies
+        if: steps.release.outputs.publish == 'true'
         run: npm ci
 
-      - name: Bump version and publish
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Publish package
+        if: steps.release.outputs.publish == 'true'
         run: |
-          # Bump version based on commit messages (optional)
-          # npm version patch -m "Release %s"
-
-          # Publish package
-          npm publish --access public
+          if [[ "$GITHUB_REF" == refs/heads/dev ]]; then
+            npm publish --access public --tag dev
+          else
+            npm publish --access public
+          fi
