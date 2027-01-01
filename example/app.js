@@ -46,7 +46,7 @@ let scanner = createScanner();
 
 function createScanner() {
     const token = elements.bridgeToken.value.trim();
-    return new Scan2Form({ requestTimeoutMs: 120000, token: token || undefined });
+    return new Scan2Form({ bridgeUrl: window.location.origin, requestTimeoutMs: 120000, token: token || undefined });
 }
 
 function setStatus(kind, message) {

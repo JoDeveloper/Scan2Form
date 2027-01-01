@@ -2,10 +2,14 @@
 // Zero-dependency bridge server. Every HTTP concern below is implemented with
 // Node built-ins so that installing this package pulls in no third-party code.
 import http from 'http';
+import https from 'https';
+import { pipeline } from 'stream/promises';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
 import { CONFIG } from './config';
+import { createTransportServer } from './transport';
+import { createScanDirectory, openScan, prepareScanRoot, removeScan } from './scan-storage';
 import { ScannerEngine } from './engines/scanner-engine';
 import { Naps2Engine } from './engines/naps2-engine';
 import { SaneEngine } from './engines/sane-engine';
@@ -14,6 +18,7 @@ import { Device, ScanFormat, ScanMode, ScanOptions } from './types';
 
 interface RequestContext {
     requestId: string;
+    scanRoot: string;
 }
 
 class HttpError extends Error {
@@ -64,50 +69,16 @@ const SHUTDOWN_FORCE_EXIT_MS = 5000;
 const EXAMPLE_ROOT = path.join(__dirname, '../example');
 const ESM_CLIENT_ROOT = path.join(__dirname, '../dist/esm');
 
-function ensureTempDirectory(): void {
-    fs.mkdirSync(CONFIG.TEMP_DIR, { recursive: true, mode: 0o700 });
-    try {
-        fs.chmodSync(CONFIG.TEMP_DIR, 0o700);
-    } catch {
-        // Windows does not use POSIX directory permissions.
-    }
-}
+const scheme = CONFIG.TLS_CERT_FILE ? 'https' : 'http';
+const localOrigins = new Set(['127.0.0.1', 'localhost', '[::1]'].map(host =>
+    new URL(`${scheme}://${host}:${CONFIG.PORT}`).origin
+));
 
-function cleanupStaleFiles(): void {
-    const cutoff = Date.now() - CONFIG.TEMP_FILE_MAX_AGE_MS;
-    const filePattern = /^scan_[a-f0-9-]+\.(pdf|jpg|jpeg|png|tiff)$/i;
-
-    for (const entry of fs.readdirSync(CONFIG.TEMP_DIR, { withFileTypes: true })) {
-        if (!entry.isFile() || !filePattern.test(entry.name)) continue;
-
-        const filePath = path.join(CONFIG.TEMP_DIR, entry.name);
-        try {
-            if (fs.statSync(filePath).mtimeMs < cutoff) fs.unlinkSync(filePath);
-        } catch (error) {
-            console.warn(`Unable to clean temporary scan file ${entry.name}:`, getErrorMessage(error));
-        }
-    }
-}
-
-async function removeFile(filePath: string): Promise<void> {
-    try {
-        await fs.promises.unlink(filePath);
-    } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
-}
-
-ensureTempDirectory();
-cleanupStaleFiles();
-
-const localOrigins = new Set([
-    `http://127.0.0.1:${CONFIG.PORT}`,
-    `http://localhost:${CONFIG.PORT}`,
-    `http://[::1]:${CONFIG.PORT}`,
-]);
+const displayHost = CONFIG.HOST.includes(':') ? `[${CONFIG.HOST}]` : CONFIG.HOST;
+const bridgeOrigin = new URL(`${scheme}://${displayHost}:${CONFIG.PORT}`).origin;
 
 function isAllowedOrigin(origin: string): boolean {
-    return localOrigins.has(origin) || CONFIG.ALLOWED_ORIGINS.includes(origin);
+    return origin === bridgeOrigin || localOrigins.has(origin) || CONFIG.ALLOWED_ORIGINS.includes(origin);
 }
 
 function getOrigin(req: http.IncomingMessage): string | undefined {
@@ -244,8 +215,9 @@ async function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, 
 const engines: ScannerEngine[] = [new Naps2Engine(), new SaneEngine()];
 let cachedEngine: { engine: ScannerEngine; checkedAt: number } | null = null;
 let engineDiscovery: Promise<ScannerEngine> | null = null;
-let scanInProgress = false;
+let deviceDiscovery: Promise<Device[]> | null = null;
 let deviceCache: { engineName: string; devices: Device[]; expiresAt: number } | null = null;
+const deviceAttempts = new Map<string, number[]>();
 const scanAttempts = new Map<string, number[]>();
 let activeScanAbort: AbortController | null = null;
 
@@ -285,32 +257,33 @@ function publicError(error: unknown, fallback: string): { status: number; code: 
     return { status: 500, code: 'INTERNAL_ERROR', message: fallback };
 }
 
-function scanRateLimit(req: http.IncomingMessage, res: http.ServerResponse, ctx: RequestContext): boolean {
+function rateLimit(
+    req: http.IncomingMessage, res: http.ServerResponse, ctx: RequestContext,
+    attempts: Map<string, number[]>, clientLimit: number, globalLimit?: number,
+): boolean {
     const key = req.socket.remoteAddress || 'unknown';
     const now = Date.now();
-
-    if (scanAttempts.size > 1000) {
-        for (const [candidate, timestamps] of scanAttempts) {
-            if (!timestamps.some(timestamp => now - timestamp < CONFIG.RATE_LIMIT_WINDOW_MS)) {
-                scanAttempts.delete(candidate);
-            }
+    const cutoff = now - CONFIG.RATE_LIMIT_WINDOW_MS;
+    if (attempts.size > 1000) {
+        for (const [candidate, times] of attempts) {
+            if (times[times.length - 1] <= cutoff) attempts.delete(candidate);
         }
     }
 
-    const recentAttempts = (scanAttempts.get(key) || [])
-        .filter(timestamp => now - timestamp < CONFIG.RATE_LIMIT_WINDOW_MS);
-
-    if (recentAttempts.length === 0) scanAttempts.delete(key);
-
-    if (recentAttempts.length >= CONFIG.MAX_SCAN_REQUESTS_PER_WINDOW) {
-        const retryAfter = Math.max(1, Math.ceil((recentAttempts[0] + CONFIG.RATE_LIMIT_WINDOW_MS - now) / 1000));
-        res.setHeader('Retry-After', String(retryAfter));
-        sendError(res, 429, 'RATE_LIMITED', 'Too many scan requests. Please wait before trying again.', ctx);
+    const recent = (id: string) => (attempts.get(id) || []).filter(time => time > cutoff);
+    const client = recent(key);
+    const all = globalLimit ? recent('*') : [];
+    const waitMs = Math.max(
+        client.length >= clientLimit ? client[0] - cutoff : 0,
+        globalLimit && all.length >= globalLimit ? all[0] - cutoff : 0,
+    );
+    if (waitMs > 0) {
+        res.setHeader('Retry-After', String(Math.ceil(waitMs / 1000)));
+        sendError(res, 429, 'RATE_LIMITED', 'Too many requests. Please wait before trying again.', ctx);
         return false;
     }
-
-    recentAttempts.push(now);
-    scanAttempts.set(key, recentAttempts);
+    attempts.set(key, [...client, now]);
+    if (globalLimit) attempts.set('*', [...all, now]);
     return true;
 }
 
@@ -377,7 +350,7 @@ async function handleHealth(res: http.ServerResponse): Promise<void> {
             engine: engine.name,
             version: CONFIG.VERSION,
             formats: CONFIG.ALLOWED_FORMATS,
-            busy: scanInProgress,
+            busy: activeScanAbort !== null,
         });
     } catch (error) {
         console.warn('Health check: no scanner engine available:', getErrorMessage(error));
@@ -386,7 +359,7 @@ async function handleHealth(res: http.ServerResponse): Promise<void> {
             error: 'No scanner engine is available',
             code: 'NO_ENGINE',
             version: CONFIG.VERSION,
-            busy: scanInProgress,
+            busy: activeScanAbort !== null,
         });
     }
 }
@@ -401,8 +374,13 @@ async function handleDevices(url: URL, res: http.ServerResponse, ctx: RequestCon
             return;
         }
 
-        const devices = await engine.listDevices();
-        deviceCache = { engineName: engine.name, devices, expiresAt: Date.now() + CONFIG.DEVICE_CACHE_TTL_MS };
+        if (!deviceDiscovery) {
+            deviceDiscovery = engine.listDevices().then(devices => {
+                deviceCache = { engineName: engine.name, devices, expiresAt: Date.now() + CONFIG.DEVICE_CACHE_TTL_MS };
+                return devices;
+            }).finally(() => { deviceDiscovery = null; });
+        }
+        const devices = await deviceDiscovery;
         res.setHeader('Cache-Control', 'no-store');
         sendJson(res, 200, { devices });
     } catch (error) {
@@ -412,46 +390,44 @@ async function handleDevices(url: URL, res: http.ServerResponse, ctx: RequestCon
     }
 }
 
-function sendScanFile(res: http.ServerResponse, ctx: RequestContext, filePath: string, extension: string, size: number): Promise<void> {
-    return new Promise<void>(resolve => {
-        let cleaned = false;
-        const cleanup = () => {
-            if (cleaned) return;
-            cleaned = true;
-            void removeFile(filePath)
-                .catch(error => console.error('Scan cleanup error:', getErrorMessage(error)))
-                .finally(resolve);
-        };
-
-        // 'close' fires both after a successful delivery and on client aborts.
-        res.once('close', cleanup);
+async function sendScanFile(
+    res: http.ServerResponse, filePath: string, extension: string, controller: AbortController,
+): Promise<void> {
+    const { file, size } = await openScan(filePath);
+    const expire = () => {
+        controller.abort();
+        res.destroy();
+    };
+    const deadline = setTimeout(expire, CONFIG.DELIVERY_TIMEOUT_MS);
+    try {
+        if (controller.signal.aborted || res.destroyed) return;
+        res.setTimeout(CONFIG.DELIVERY_IDLE_TIMEOUT_MS, expire);
         res.setHeader('Cache-Control', 'no-store');
         res.setHeader('Content-Disposition', `inline; filename="scanned_document.${extension}"`);
         res.statusCode = 200;
         res.setHeader('Content-Type', SCAN_MIME_TYPES[extension] || 'application/octet-stream');
         res.setHeader('Content-Length', size);
 
-        const stream = fs.createReadStream(filePath);
-        stream.once('error', (error) => {
-            console.error(`[${ctx.requestId}] Scan delivery error:`, getErrorMessage(error));
-            if (!res.headersSent && !res.writableEnded && !res.destroyed) {
-                sendError(res, 500, 'DELIVERY_FAILED', 'Unable to deliver the scan result', ctx);
-            } else {
-                res.destroy();
-            }
-            cleanup();
-        });
-        stream.pipe(res);
-    });
+        // Supplying fd prevents reopening the path. Bound reads to the checked size.
+        const stream = fs.createReadStream('', { fd: file, end: size - 1 });
+        await pipeline(stream, res, { signal: controller.signal });
+    } finally {
+        clearTimeout(deadline);
+        res.removeListener('timeout', expire);
+        await file.close();
+    }
+}
+
+function rejectBusyScan(res: http.ServerResponse, ctx: RequestContext): boolean {
+    if (!activeScanAbort) return false;
+    res.setHeader('Retry-After', '5');
+    sendError(res, 409, 'SCAN_IN_PROGRESS', 'A scan is already in progress.', ctx);
+    return true;
 }
 
 async function handleScan(req: http.IncomingMessage, res: http.ServerResponse, ctx: RequestContext): Promise<void> {
-    if (scanInProgress) {
-        res.setHeader('Retry-After', '5');
-        sendError(res, 409, 'SCAN_IN_PROGRESS', 'A scan is already in progress.', ctx);
-        return;
-    }
-    if (!scanRateLimit(req, res, ctx)) return;
+    if (rejectBusyScan(res, ctx)) return;
+    if (!rateLimit(req, res, ctx, scanAttempts, CONFIG.MAX_SCAN_REQUESTS_PER_WINDOW)) return;
 
     let body: unknown;
     try {
@@ -470,42 +446,31 @@ async function handleScan(req: http.IncomingMessage, res: http.ServerResponse, c
         return;
     }
 
-    scanInProgress = true;
-    const scanId = crypto.randomUUID();
-    const ext = request.format === 'jpeg' ? 'jpg' : request.format;
-    const finalFilePath = path.join(CONFIG.TEMP_DIR, `scan_${scanId}.${ext}`);
+    // Other requests may have finished parsing first. Check and claim the
+    // single slot synchronously, using its abort controller as the owner.
+    if (res.destroyed || rejectBusyScan(res, ctx)) return;
     const abortController = new AbortController();
     activeScanAbort = abortController;
     const abortScan = () => abortController.abort();
-    req.once('aborted', abortScan);
-    res.once('close', () => {
+    const onClose = () => {
         if (!res.writableFinished) abortScan();
-    });
+    };
+    req.once('aborted', abortScan);
+    res.once('close', onClose);
 
+    let finalFilePath: string | undefined;
     try {
         const engine = await getEngine();
+        const ext = request.format === 'jpeg' ? 'jpg' : request.format;
+        const directory = await createScanDirectory(ctx.scanRoot);
+        finalFilePath = path.join(directory, `scan_${ctx.requestId}.${ext}`);
+        if (abortController.signal.aborted) return;
         console.log(`Starting scan with ${engine.name}...`);
         await engine.scan(request, finalFilePath, abortController.signal);
-
-        if (abortController.signal.aborted) {
-            throw new ScanError('SCAN_ABORTED', 'Scan cancelled.', null, 499);
-        }
-
-        const fileStats = await fs.promises.lstat(finalFilePath).catch(() => null);
-        if (!fileStats?.isFile() || fileStats.size === 0) {
-            throw new ScanError('FILE_MISSING', 'Scan finished without a readable output file.', null, 500);
-        }
-        if (fileStats.size > CONFIG.MAX_SCAN_BYTES) {
-            throw new ScanError('FILE_TOO_LARGE', 'The scanned file exceeds the configured size limit.', null, 413);
-        }
-        try {
-            await fs.promises.chmod(finalFilePath, 0o600);
-        } catch (error) {
-            throw new ScanError('FILE_PERMISSION_FAILED', 'Unable to secure the scan output file.', getErrorMessage(error), 500);
-        }
-
-        await sendScanFile(res, ctx, finalFilePath, ext, fileStats.size);
+        if (abortController.signal.aborted) return;
+        await sendScanFile(res, finalFilePath, ext, abortController);
     } catch (error) {
+        if (abortController.signal.aborted) return;
         const result = publicError(error, 'Scan failed');
         console.error(`[${ctx.requestId}] Scan error (${result.code}):`, getErrorMessage(error));
         if (result.status >= 500) {
@@ -515,9 +480,12 @@ async function handleScan(req: http.IncomingMessage, res: http.ServerResponse, c
         sendError(res, result.status, result.code, result.message, ctx);
     } finally {
         req.removeListener('aborted', abortScan);
-        activeScanAbort = null;
-        await removeFile(finalFilePath).catch(error => console.error('Scan cleanup error:', getErrorMessage(error)));
-        scanInProgress = false;
+        res.removeListener('close', onClose);
+        if (abortController.signal.aborted && !res.destroyed) res.destroy();
+        if (finalFilePath) {
+            await removeScan(finalFilePath).catch(error => console.error('Scan cleanup error:', getErrorMessage(error)));
+        }
+        if (activeScanAbort === abortController) activeScanAbort = null;
     }
 }
 
@@ -575,12 +543,20 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
 
     if (pathname === '/health' || pathname === '/devices' || pathname === '/scan') {
         const origin = getOrigin(req);
-        if (origin && !isAllowedOrigin(origin)) {
+        const site = req.headers['sec-fetch-site'];
+        if (origin ? !isAllowedOrigin(origin) : site === 'cross-site') {
             sendError(res, 403, 'ORIGIN_NOT_ALLOWED', 'Origin is not allowed to access the local bridge', ctx);
             return;
         }
         if (!isAuthorized(req)) {
             sendError(res, 401, 'UNAUTHORIZED', 'A valid bridge token is required', ctx);
+            return;
+        }
+        // Browsers can omit Origin on same-origin GETs. Match the destination
+        // against the bridge itself before accepting that Fetch Metadata signal.
+        if (pathname === '/devices' && !origin && !CONFIG.API_TOKEN &&
+            !(site === 'same-origin' && localOrigins.has(`${scheme}://${req.headers.host}`))) {
+            sendError(res, 403, 'ORIGIN_NOT_ALLOWED', 'Device discovery requires a trusted origin or bridge token', ctx);
             return;
         }
     }
@@ -590,6 +566,8 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
         return;
     }
     if (pathname === '/devices' && (method === 'GET' || method === 'HEAD')) {
+        if (!rateLimit(req, res, ctx, deviceAttempts, CONFIG.MAX_DEVICE_REQUESTS_PER_WINDOW,
+            CONFIG.MAX_GLOBAL_DEVICE_REQUESTS_PER_WINDOW)) return;
         await handleDevices(url, res, ctx);
         return;
     }
@@ -610,8 +588,8 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     sendError(res, 404, 'NOT_FOUND', 'Not found', ctx);
 }
 
-function requestHandler(req: http.IncomingMessage, res: http.ServerResponse): void {
-    const ctx: RequestContext = { requestId: crypto.randomUUID() };
+function requestHandler(req: http.IncomingMessage, res: http.ServerResponse, scanRoot: string): void {
+    const ctx: RequestContext = { requestId: crypto.randomUUID(), scanRoot };
     res.setHeader('X-Request-Id', ctx.requestId);
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
@@ -620,7 +598,7 @@ function requestHandler(req: http.IncomingMessage, res: http.ServerResponse): vo
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     res.setHeader(
         'Content-Security-Policy',
-        `default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; img-src 'self' data: blob:; frame-src 'self' blob:; script-src 'self'; style-src 'self'; connect-src 'self' http://127.0.0.1:${CONFIG.PORT} http://localhost:${CONFIG.PORT} http://[::1]:${CONFIG.PORT}`
+        `default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; img-src 'self' data: blob:; frame-src 'self' blob:; script-src 'self'; style-src 'self'; connect-src 'self'`
     );
     applyCorsHeaders(req, res);
 
@@ -630,8 +608,14 @@ function requestHandler(req: http.IncomingMessage, res: http.ServerResponse): vo
     });
 }
 
-function createBridgeServer(): http.Server {
-    return http.createServer(requestHandler);
+function createBridgeServer(): http.Server | https.Server {
+    const server = createTransportServer((req, res) => requestHandler(req, res, scanRoot));
+    const scanRoot = prepareScanRoot();
+    server.headersTimeout = 15000;
+    server.requestTimeout = 30000;
+    // SANE may run two consecutive commands before a response can start.
+    server.setTimeout(2 * CONFIG.SCAN_TIMEOUT_MS + 30000);
+    return server;
 }
 
 const CLI_HELP = `Scan2Form Bridge v${CONFIG.VERSION}
@@ -647,7 +631,10 @@ Configuration is provided through environment variables:
   PORT=${CONFIG.PORT}                              Listen port
   HOST=${CONFIG.HOST}                        Bind address (keep on loopback)
   SCAN2FORM_ALLOWED_ORIGINS                Comma-separated browser origin allowlist
-  SCAN2FORM_API_TOKEN                      Optional bearer token required by clients
+  SCAN2FORM_API_TOKEN                      Bearer token (required outside loopback)
+  SCAN2FORM_TLS_CERT_FILE                  TLS certificate chain in PEM format
+  SCAN2FORM_TLS_KEY_FILE                   TLS private key in PEM format
+  TEMP_DIR                                 Private scan directory
   NAPS2_DRIVER                             NAPS2 driver (wia, twain, sane, escl, apple)
 
 See the README for the full list of supported variables.`;
@@ -665,7 +652,13 @@ if (require.main === module) {
         process.exit(0);
     }
 
-    const server = createBridgeServer();
+    let server: http.Server | https.Server;
+    try {
+        server = createBridgeServer();
+    } catch (error) {
+        console.error('Unable to start Scan2Form:', getErrorMessage(error));
+        process.exit(1);
+    }
     server.on('error', (error: NodeJS.ErrnoException) => {
         if (error.code === 'EADDRINUSE') {
             console.error(`Port ${CONFIG.PORT} is already in use. Stop the other process or set PORT to a different value.`);
@@ -675,12 +668,10 @@ if (require.main === module) {
         process.exit(1);
     });
 
-    server.listen(CONFIG.PORT, CONFIG.HOST, () => {
-        console.log(`Scan2Form Bridge running at http://${CONFIG.HOST}:${CONFIG.PORT}`);
-        console.log(`Open Example: http://${CONFIG.HOST}:${CONFIG.PORT}/example/index.html`);
-        if (CONFIG.HOST !== '127.0.0.1' && CONFIG.HOST !== 'localhost' && CONFIG.HOST !== '::1') {
-            console.warn('Warning: the bridge is bound beyond loopback. Use firewall rules and an API token before exposing it to a network.');
-        }
+    const bindHost = CONFIG.HOST.toLowerCase() === 'localhost' ? '127.0.0.1' : CONFIG.HOST;
+    server.listen(CONFIG.PORT, bindHost, () => {
+        console.log(`Scan2Form Bridge running at ${bridgeOrigin}`);
+        console.log(`Open Example: ${bridgeOrigin}/example/index.html`);
         if (CONFIG.ALLOWED_ORIGINS.length > 0) console.log(`Allowed browser origins: ${CONFIG.ALLOWED_ORIGINS.join(', ')}`);
         if (CONFIG.API_TOKEN) console.log('API token authentication is enabled.');
     });

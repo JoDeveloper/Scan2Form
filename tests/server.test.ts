@@ -8,6 +8,7 @@ import { CONFIG } from '../src/config';
 const mockSpawnFn = jest.fn();
 
 jest.mock('child_process', () => ({
+    ...jest.requireActual('child_process'),
     spawn: mockSpawnFn
 }));
 
@@ -48,7 +49,6 @@ describe('Bridge Server API', () => {
     };
 
     beforeAll(() => {
-        if (!fs.existsSync(CONFIG.TEMP_DIR)) fs.mkdirSync(CONFIG.TEMP_DIR);
         // dist/ is gitignored, so guarantee the served browser bundle exists.
         const esmClientPath = path.join(__dirname, '..', 'dist', 'esm', 'scanner-client.js');
         if (!fs.existsSync(esmClientPath)) {
@@ -140,8 +140,8 @@ describe('Bridge Server API', () => {
         mockSpawnFn.mockImplementationOnce(() => createMockChild(0));
         mockSpawnFn.mockImplementationOnce(() => createMockChild(0, 'Scanner One\nScanner One\n'));
 
-        const first = await request(app).get('/devices');
-        const second = await request(app).get('/devices');
+        const first = await request(app).get('/devices').set('Origin', `http://localhost:${CONFIG.PORT}`);
+        const second = await request(app).get('/devices').set('Origin', `http://localhost:${CONFIG.PORT}`);
 
         expect(first.status).toBe(200);
         expect(first.body.devices).toEqual([expect.objectContaining({ id: 'Scanner One', name: 'Scanner One' })]);

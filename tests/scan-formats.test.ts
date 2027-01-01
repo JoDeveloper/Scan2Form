@@ -1,13 +1,12 @@
 import request from 'supertest';
 import { EventEmitter } from 'events';
 import fs from 'fs';
-import path from 'path';
-import { CONFIG } from '../src/config';
 
 // Define the mock function globally
 const mockSpawnFn = jest.fn();
 
 jest.mock('child_process', () => ({
+    ...jest.requireActual('child_process'),
     spawn: mockSpawnFn
 }));
 
@@ -45,10 +44,6 @@ describe('Scan Formats', () => {
         }
         return child;
     };
-
-    beforeAll(() => {
-        if (!fs.existsSync(CONFIG.TEMP_DIR)) fs.mkdirSync(CONFIG.TEMP_DIR);
-    });
 
     beforeEach(() => {
         mockSpawnFn.mockReset();

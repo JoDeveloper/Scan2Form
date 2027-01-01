@@ -44,6 +44,8 @@ const MIME_TYPES: Record<string, string> = {
     'image/png': 'image/png',
 };
 
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', '[::1]', 'localhost']);
+
 export class Scan2Form {
     private readonly bridgeUrl: string;
     private readonly requestTimeoutMs: number;
@@ -57,6 +59,9 @@ export class Scan2Form {
 
         if (!['http:', 'https:'].includes(parsedUrl.protocol)) {
             throw new Error('Bridge URL must use http or https');
+        }
+        if (parsedUrl.protocol === 'http:' && !LOOPBACK_HOSTS.has(parsedUrl.hostname)) {
+            throw new Error('Non-loopback bridge URLs must use HTTPS');
         }
 
         parsedUrl.search = '';
@@ -93,6 +98,7 @@ export class Scan2Form {
                 ...init,
                 cache: 'no-store',
                 credentials: 'omit',
+                redirect: 'error',
                 headers,
                 signal: controller.signal,
             });

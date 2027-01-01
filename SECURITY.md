@@ -6,19 +6,23 @@ Scan2Form is a local bridge that lets a browser page use the machine's physical 
 
 ### Zero runtime dependencies
 
-As of v1.5.0 the package declares **no runtime dependencies**. The bridge server is implemented with Node.js built-ins only (`node:http`, `node:fs`, `node:crypto`, `node:child_process`), so installing `scan2form` downloads no third-party code. Versions 1.3.1 and earlier depended on `express`, `cors`, and `uuid`; that transitive tree carried known CVEs and unmaintained packages and was removed in the v1.5.0 rewrite with all endpoints and safeguards preserved.
+The package declares **no runtime dependencies**. The bridge uses Node.js built-ins, including `node:http`, `node:https`, `node:fs`, `node:crypto` and `node:child_process`.
 
 ### What the process does
 
-- **Binds an HTTP server** on `127.0.0.1:3000` by default (`HOST`/`PORT` to change). Cross-origin browser access requires an exact origin allowlist match; an optional bearer token (`SCAN2FORM_API_TOKEN`) is compared with `crypto.timingSafeEqual`.
-- **Spawns local scanner software** (`naps2.console`, `scanimage`, `sips`) with fixed argument vectors — never through a shell. Device names from requests are passed as single arguments after validation (length, character, and format checks), so they cannot be interpreted as command-line options or shell syntax.
-- **Reads environment variables** for configuration only (port, host, limits, origins, token, NAPS2 driver). No secrets beyond the optional API token are read, and nothing is sent anywhere: there is no telemetry, update check, or outbound network call.
-- **Writes temporary files** (`scan_<uuid>.<ext>`) into a private directory (mode `0700`, files mode `0600`) and deletes them immediately after delivery to the browser. Stale files are removed on startup.
+- **Listens on loopback** at `127.0.0.1:3000` by default. Other network interfaces require native HTTPS and a bearer token. The browser client rejects remote HTTP URLs and redirects. See [network configuration](README.md#network-access) for certificate and token setup.
+- **Checks access** against exact browser origins and compares configured bearer tokens with `crypto.timingSafeEqual`. Originless device requests require a valid configured token or a same-origin browser signal with a matching loopback Host. A token is optional on loopback. Other local processes can use a tokenless bridge.
+- **Runs installed scanner software** (`naps2.console`, `scanimage`, `sips`) directly with argument arrays. The bridge validates device identifiers and supplies each as one argument.
+- **Reads configuration** from the environment, including the API token and paths to the TLS certificate and private key. The bridge has no telemetry or update check.
+- **Checks private storage** before listening. POSIX checks include ownership, directory mode and parent permissions. Windows uses a fixed Windows PowerShell program to establish and verify a protected directory ACL and child inheritance. The directory path is passed as data.
+- **Isolates each scan** in a new private directory. The bridge checks file type, link count and size on the descriptor used for delivery. POSIX opens refuse symlinks and apply mode `0600` to the open file. Windows checks file identity across the open. The bridge removes output after delivery, timeout or cancellation and checks for stale scans on startup.
 
 ### Request handling safeguards
 
 - Strict JSON request parsing with a 16 KB body limit (`JSON_BODY_LIMIT_BYTES`)
-- Per-client scan rate limiting and a single concurrent scan
+- Per-client scan limits and a single active request through capture, delivery and cleanup
+- Per-client and global device limits, cached results and one discovery operation shared by overlapping refreshes
+- Absolute and idle timeouts on scan delivery
 - Bounded scanner command output and duration; scans are aborted when the client disconnects
 - Security headers on every response (`Content-Security-Policy`, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Cross-Origin-Opener-Policy`, `Permissions-Policy`)
 - Static serving restricted to the example UI and the browser client bundle, with path-traversal and dotfile protection
