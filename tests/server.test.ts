@@ -63,7 +63,7 @@ describe('Bridge Server API', () => {
 
     test('GET /health returns 200 and status ok', async () => {
         // NAPS2 check success for getEngine
-        mockSpawnFn.mockReturnValueOnce(createMockChild(0, "", "")); 
+        mockSpawnFn.mockImplementationOnce(() => createMockChild(0));
         
         const res = await request(app).get('/health');
         expect(res.status).toBe(200);
@@ -72,7 +72,7 @@ describe('Bridge Server API', () => {
 
     test('POST /scan success flow', async () => {
         // 1. getEngine -> NAPS2 check
-        mockSpawnFn.mockReturnValueOnce(createMockChild(0));
+        mockSpawnFn.mockImplementationOnce(() => createMockChild(0));
         
         // 2. scan -> NAPS2 scan command
         mockSpawnFn.mockImplementationOnce(mockScanWithFileCheck("dummy pdf content"));

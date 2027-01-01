@@ -62,7 +62,7 @@ describe('Scan Formats', () => {
 
     test('NAPS2: POST /scan with format=jpeg generates .jpg extension', async () => {
          // 1. Detection
-         mockSpawnFn.mockReturnValueOnce(createMockChild(0));
+         mockSpawnFn.mockImplementationOnce(() => createMockChild(0));
 
          // 2. Scan
          mockSpawnFn.mockImplementationOnce(mockScanWithFileCheck("dummy jpeg content"));
@@ -82,7 +82,7 @@ describe('Scan Formats', () => {
 
     test('NAPS2: POST /scan with format=png generates .png extension', async () => {
          // 1. Detection
-         mockSpawnFn.mockReturnValueOnce(createMockChild(0));
+         mockSpawnFn.mockImplementationOnce(() => createMockChild(0));
 
          // 2. Scan
          mockSpawnFn.mockImplementationOnce(mockScanWithFileCheck("dummy png content"));
@@ -101,9 +101,9 @@ describe('Scan Formats', () => {
 
     test('SANE: POST /scan with format=jpeg uses sips conversion', async () => {
         // 1. Fail NAPS2 detection
-        mockSpawnFn.mockReturnValueOnce(createMockChild(1));
+        mockSpawnFn.mockImplementationOnce(() => createMockChild(1));
         // 2. Succeed SANE detection
-        mockSpawnFn.mockReturnValueOnce(createMockChild(0));
+        mockSpawnFn.mockImplementationOnce(() => createMockChild(0));
 
         // 3. Scan (scanimage)
         mockSpawnFn.mockImplementationOnce((cmd: string, args: string[]) => {
