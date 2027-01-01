@@ -20,7 +20,8 @@ function Read-Acl([string] $target) {
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
         throw 'Reparse points are not allowed in TEMP_DIR'
     }
-    $acl = Get-Acl -LiteralPath $target
+    # Read the descriptor directly even when the caller's PowerShell module path differs.
+    $acl = $item.GetAccessControl()
     if ($acl.GetOwner([Security.Principal.SecurityIdentifier]) -notin $trustedParents) {
         throw 'Untrusted directory owner'
     }
