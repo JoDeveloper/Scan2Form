@@ -2,60 +2,82 @@ name: Publish Package
 
 on:
   push:
-    branches:
-      - main
+    branches: [main, dev]
+    paths:
+      - package.json
+      - .github/workflows/main.yml
+  # Manual runs verify authentication only.
+  workflow_dispatch:
 
 jobs:
   publish:
     runs-on: ubuntu-latest
+    environment:
+      name: npm
+      deployment: false
+    permissions:
+      contents: read
+      id-token: write
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
-          fetch-depth: 2   # IMPORTANT: needed to compare previous commit
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Use Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
-          node-version: '20'
-          registry-url: 'https://registry.npmjs.org/'
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
 
-      - name: Check if version changed
-        id: version_check
+      - name: Check for a new npm version
+        id: release
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.before }}
         run: |
-          PREV_VERSION=$(git show HEAD~1:package.json | jq -r .version)
-          CURR_VERSION=$(jq -r .version package.json)
-
-          echo "Previous version: $PREV_VERSION"
-          echo "Current version:  $CURR_VERSION"
-
-          if [ "$PREV_VERSION" != "$CURR_VERSION" ]; then
-            echo "changed=true" >> $GITHUB_OUTPUT
-          else
-            echo "changed=false" >> $GITHUB_OUTPUT
+          previous=$(git show "$BEFORE:package.json" | jq -er .version)
+          version=$(jq -er .version package.json)
+          if [[ "$version" == "$previous" ]]; then
+            echo "Version $version is unchanged. Skipping publication."
+            exit 0
           fi
+
+          versions=$(npm view scan2form versions --json --prefer-online)
+          jq -e 'type == "array" and length > 0' <<< "$versions" > /dev/null
+          if jq -e --arg v "$version" 'index($v) != null' <<< "$versions" > /dev/null; then
+            echo "scan2form@$version is already on npm. Skipping publication."
+            exit 0
+          fi
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+
+      - name: Verify npm trusted publishing without uploading
+        if: steps.release.outputs.publish != 'true'
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const identity = await core.getIDToken('npm:registry.npmjs.org')
+            const response = await fetch('https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/scan2form', {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${identity}` },
+              redirect: 'error'
+            })
+            if (!response.ok || !(await response.json()).token) {
+              throw new Error(`npm rejected trusted publishing for scan2form (HTTP ${response.status})`)
+            }
+            core.info('npm accepted the GitHub Actions identity for scan2form. No upload requested.')
 
       - name: Install dependencies
-        if: steps.version_check.outputs.changed == 'true'
+        if: steps.release.outputs.publish == 'true'
         run: npm ci
 
-      - name: Verify npm publish token
-        if: steps.version_check.outputs.changed == 'true'
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          if [ -z "$NODE_AUTH_TOKEN" ]; then
-            echo "::error::The NPM_TOKEN secret is missing or empty. Add it under Settings > Secrets and variables > Actions."
-            exit 1
-          fi
-          if ! WHOAMI=$(npm whoami 2>&1); then
-            echo "::error::NPM_TOKEN is invalid, expired, or revoked (npm whoami failed). Generate a fresh token on npmjs.com and update the secret."
-            exit 1
-          fi
-          echo "Publishing as npm user: $WHOAMI"
-
       - name: Publish package
-        if: steps.version_check.outputs.changed == 'true'
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --access public
+        if: steps.release.outputs.publish == 'true'
+        run: |
+          if [[ "$GITHUB_REF" == refs/heads/dev ]]; then
+            npm publish --access public --tag dev
+          else
+            npm publish --access public
+          fi
